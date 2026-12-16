@@ -35,7 +35,8 @@ String mqttClientWithMac;
 const float STANDBY_TEMPERATURE_DEG = 5.0;
 
 const bool SWAP_SERIAL_PINS = true;
-const uint16_t RECIEVE_TIMEOUT_MS = 1000;
+// Time to wait for a Modbus reply. The controller normally answers within 50-60 ms.
+const uint16_t RECIEVE_TIMEOUT_MS = 250;
 WavinController wavinController(SWAP_SERIAL_PINS, RECIEVE_TIMEOUT_MS);
 
 WiFiClient wifiClient;
@@ -363,6 +364,8 @@ void publishDiagnostics()
     ", \"timeouts_packed_data\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_PACKED_DATA]) +
     ", \"timeouts_channels\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_CHANNELS]) +
     ", \"timeouts_partial\": " + String(wavinController.partialTimeoutCount) +
+    ", \"retries\": " + String(wavinController.retryCount) +
+    ", \"retries_ok\": " + String(wavinController.retrySuccessCount) +
     ", \"last_timeout\": \"" + String(wavinController.lastTimeoutCategory) + "/" + String(wavinController.lastTimeoutPage) +
       "/" + String(wavinController.lastTimeoutIndex) + " 0x" + String(wavinController.lastTimeoutFunction, HEX) +
       " rx" + String(wavinController.lastTimeoutBytes) + "\"" +

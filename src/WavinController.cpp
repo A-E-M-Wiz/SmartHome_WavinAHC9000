@@ -43,6 +43,7 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
   uint8_t buffer[RECIEVE_BUFFER_SIZE];
   uint8_t n = 0;
   unsigned long start_time = millis();
+  lastReplyWasError = false;
 
   while (millis() - start_time < recieveTimeout_ms)
   {
@@ -61,6 +62,7 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
       {
         lastExceptionCode = buffer[2];
         errorCount++;
+        lastReplyWasError = true;
         return false;
       }
 
@@ -101,6 +103,26 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
 }
 
 
+// Send a request and wait for the reply. Some requests get no reply at all, so a request without
+// a valid reply is sent once more. An error reply from the controller is not retried, because it
+// would give the same answer again. Repeating a write is safe: it writes the same value again.
+bool WavinController::transaction(uint8_t *message, uint8_t length, uint16_t *reply, uint8_t cmdtype)
+{
+  transmit(message, length);
+  if (recieve(reply, cmdtype)) return true;
+  if (lastReplyWasError) return false;
+
+  retryCount++;
+  transmit(message, length);
+  if (recieve(reply, cmdtype))
+  {
+    retrySuccessCount++;
+    return true;
+  }
+  return false;
+}
+
+
 void WavinController::transmit(uint8_t *data, uint8_t lenght)
 {
   // Empty recieve buffer before sending
@@ -132,9 +154,7 @@ bool WavinController::readRegisters(uint8_t category, uint8_t page, uint8_t inde
   requestCategory = category;
   requestPage = page;
   requestIndex = index;
-  transmit(message, 8);
-
-  return recieve(reply, MODBUS_READ_REGISTER);
+  return transaction(message, 8, reply, MODBUS_READ_REGISTER);
 }
 
 
@@ -159,10 +179,8 @@ bool WavinController::writeRegister(uint8_t category, uint8_t page, uint8_t inde
   requestCategory = category;
   requestPage = page;
   requestIndex = index;
-  transmit(message, 10);
-
   uint16_t reply[1];
-  return recieve(reply, MODBUS_WRITE_REGISTER); // Recieve reply but ignore it. Asume it's ok
+  return transaction(message, 10, reply, MODBUS_WRITE_REGISTER); // Reply content is not checked
 }
 
 bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value, uint16_t mask)
@@ -188,8 +206,6 @@ bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_
   requestCategory = category;
   requestPage = page;
   requestIndex = index;
-  transmit(message, 12);
-
   uint16_t reply[1];
-  return recieve(reply, MODBUS_WRITE_MASKED_REGISTER); // Recieve reply but ignore it. Asume it's ok
+  return transaction(message, 12, reply, MODBUS_WRITE_MASKED_REGISTER); // Reply content is not checked
 }
