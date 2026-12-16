@@ -22,6 +22,8 @@ const String   MQTT_SUFFIX_MODE_GET     = "/mode";
 const String   MQTT_SUFFIX_MODE_SET     = "/mode_set";
 const String   MQTT_SUFFIX_BATTERY      = "/battery";
 const String   MQTT_SUFFIX_OUTPUT       = "/output";
+const String   MQTT_SUFFIX_STANDBY_GET  = "/standby";      // module topics, not per channel
+const String   MQTT_SUFFIX_STANDBY_SET  = "/standby_set";
 
 const String   MQTT_VALUE_MODE_STANDBY  = "off";
 const String   MQTT_VALUE_MODE_MANUAL   = "heat";
@@ -70,6 +72,11 @@ struct lastKnownValue_t {
 const uint16_t LAST_VALUE_UNKNOWN = 0xFFFF;
 
 bool configurationPublished[WavinController::NUMBER_OF_CHANNELS];
+
+// Standby temperature of each channel as read from the controller, LAST_VALUE_UNKNOWN until read
+uint16_t standbyTemperature[WavinController::NUMBER_OF_CHANNELS];
+uint8_t standbyReadAttempts[WavinController::NUMBER_OF_CHANNELS];
+String lastSentStandbyPayload;
 
 // Channels without a thermostat do not change during normal use, so they are not read on
 // every poll. All channels are read at start, and unused channels again once an hour, so a
@@ -151,6 +158,9 @@ bool channelIndexFromTopic(const String &topic, uint8_t &channelIndex)
 }
 
 
+void writeStandbyTemperature(const String &payload);   // see "Standby temperature" below
+
+
 void mqttCallback(char* topic, byte* payload, unsigned int length)
 {
   String topicString = String(topic);
@@ -162,6 +172,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
   }
   terminatedPayload[length] = 0;
   String payloadString = String(terminatedPayload);
+
+  if (topicString == MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_STANDBY_SET)
+  {
+    writeStandbyTemperature(payloadString);
+    lastUpdateTime = 0;
+    return;
+  }
 
   uint8_t channelIndex;
   if (!channelIndexFromTopic(topicString, channelIndex)) return;   // not a valid channel, ignore
@@ -210,7 +227,10 @@ void resetLastSentValues()
     lastSentValues[i].mode = LAST_VALUE_UNKNOWN;
 
     configurationPublished[i] = false;
+    standbyTemperature[i] = LAST_VALUE_UNKNOWN;
+    standbyReadAttempts[i] = 0;
   }
+  lastSentStandbyPayload = "";
 }
 
 
@@ -323,6 +343,118 @@ void publishConfiguration(uint8_t channelIndex)
   mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true);
 
   configurationPublished[channelIndex] = true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Standby temperature
+// The temperature the controller holds a channel at in mode "off". The controller stores it
+// per channel, but HomeAssistant shows it as one setting for all channels of the module.
+// It is read once per MQTT connection, and only written when it is changed in HomeAssistant.
+// ---------------------------------------------------------------------------
+const float STANDBY_MIN_TEMP = 5.0;   // lowest standby temperature that can be set in HomeAssistant
+const uint8_t STANDBY_MAX_READ_ATTEMPTS = 2;   // polls to try reading a channel, per MQTT connection
+bool standbyDiscoveryPublished = false;
+
+
+// True when a channel's standby temperature is not known and will not be read again
+bool standbyReadGivenUp(uint8_t channelIndex)
+{
+  return standbyTemperature[channelIndex] == LAST_VALUE_UNKNOWN &&
+         standbyReadAttempts[channelIndex] >= STANDBY_MAX_READ_ATTEMPTS;
+}
+
+
+// Read the standby temperature of a used channel, if it is not known yet
+void readStandbyTemperature(uint8_t channelIndex)
+{
+  if (standbyTemperature[channelIndex] != LAST_VALUE_UNKNOWN) return;
+  if (standbyReadGivenUp(channelIndex)) return;
+  standbyReadAttempts[channelIndex]++;
+
+  uint16_t registers[1];
+  if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_STANDBY_TEMPERATURE, 1, registers))
+  {
+    standbyTemperature[channelIndex] = registers[0];
+  }
+}
+
+
+// Write a new standby temperature from HomeAssistant to all used channels.
+// Values outside STANDBY_MIN_TEMP to MAX_TEMP are ignored.
+void writeStandbyTemperature(const String &payload)
+{
+  float value = payload.toFloat();
+  if (value < STANDBY_MIN_TEMP || value > MAX_TEMP) return;
+
+  uint16_t temperature = temperatureFromString(payload);
+  for (uint8_t channelIndex = 0; channelIndex < WavinController::NUMBER_OF_CHANNELS; channelIndex++)
+  {
+    if (channelState[channelIndex] != CHANNEL_USED) continue;
+
+    wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_STANDBY_TEMPERATURE, temperature);
+    standbyTemperature[channelIndex] = LAST_VALUE_UNKNOWN;   // read again on the next poll
+    standbyReadAttempts[channelIndex] = 0;
+  }
+}
+
+
+// Discovery message for the standby temperature setting. Returns true when it was sent.
+bool publishStandbyConfiguration()
+{
+  String topic = String("homeassistant/number/" + mqttDeviceNameWithMac + "/standby_temperature/config");
+  String message = String(
+    "{\"name\": \"Standby temperature\", "
+    "\"unique_id\": \"" + mqttDeviceNameWithMac + "_standby_temperature\", "
+    "\"~\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "\", "
+    "\"command_topic\": \"~" + MQTT_SUFFIX_STANDBY_SET + "\", "
+    "\"state_topic\": \"~" + MQTT_SUFFIX_STANDBY_GET + "\", "
+    "\"value_template\": \"{{ value_json.value }}\", "
+    "\"json_attributes_topic\": \"~" + MQTT_SUFFIX_STANDBY_GET + "\", "
+    "\"min\": " + String(STANDBY_MIN_TEMP, 1) + ", "
+    "\"max\": " + String(MAX_TEMP, 1) + ", "
+    "\"step\": " + String(TEMP_STEP, 1) + ", "
+    "\"mode\": \"box\", "
+    "\"unit_of_measurement\": \"°C\", "
+    "\"device_class\": \"temperature\", "
+    "\"entity_category\": \"config\", "
+    "\"availability_topic\": \"~" + MQTT_ONLINE + "\", "
+    "\"payload_available\": \"True\", "
+    "\"payload_not_available\": \"False\", " +
+    deviceJson() + "}"
+  );
+  return mqttClient.publish(topic.c_str(), message.c_str(), true);
+}
+
+
+// Publish the standby temperature when all used channels have been read (or given up) and it
+// has changed. The value is the one of the first channel read; all_channels_equal tells if the
+// others match. Channels that could not be read are left out.
+void publishStandbyTemperature()
+{
+  if (!standbyDiscoveryPublished) standbyDiscoveryPublished = publishStandbyConfiguration();
+
+  uint16_t value = LAST_VALUE_UNKNOWN;
+  bool allEqual = true;
+  for (uint8_t channelIndex = 0; channelIndex < WavinController::NUMBER_OF_CHANNELS; channelIndex++)
+  {
+    if (channelState[channelIndex] != CHANNEL_USED) continue;
+    if (standbyReadGivenUp(channelIndex)) continue;
+    if (standbyTemperature[channelIndex] == LAST_VALUE_UNKNOWN) return;   // not all read yet
+
+    if (value == LAST_VALUE_UNKNOWN) value = standbyTemperature[channelIndex];
+    else if (standbyTemperature[channelIndex] != value) allEqual = false;
+  }
+  if (value == LAST_VALUE_UNKNOWN) return;   // no used channels
+
+  String payload = String(
+    "{\"value\": " + temperatureAsFloatString(value) +
+    ", \"all_channels_equal\": " + (allEqual ? "true" : "false") + "}"
+  );
+  if (payload == lastSentStandbyPayload) return;
+
+  String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_STANDBY_GET);
+  if (mqttClient.publish(topic.c_str(), payload.c_str(), true)) lastSentStandbyPayload = payload;
 }
 
 
@@ -506,6 +638,9 @@ void loop()
           
           String modeSetTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/+" + MQTT_SUFFIX_MODE_SET);
           mqttClient.subscribe(modeSetTopic.c_str(), 1);
+
+          String standbySetTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_STANDBY_SET);
+          mqttClient.subscribe(standbySetTopic.c_str(), 1);
           
           mqttClient.publish(will.c_str(), (const uint8_t *)"True", 4, true);
 
@@ -569,6 +704,8 @@ void loop()
           {
             publishConfiguration(channelIndex);
           }
+
+          readStandbyTemperature(channelIndex);
 
           // Read the current setpoint programmed for channel
           if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, 1, registers))
@@ -638,6 +775,8 @@ void loop()
 
       lastPollTime_ms = millis() - pollStart;
       if (lastPollTime_ms > maxPollTime_ms) maxPollTime_ms = lastPollTime_ms;
+
+      publishStandbyTemperature();
     }
 
     publishDiagnostics();
