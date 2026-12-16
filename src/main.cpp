@@ -9,9 +9,11 @@ bool otaStarted = false;
 
 // MQTT defines
 // Esp8266 MAC will be added to the device name, to ensure unique topics
-// Default is topics like 'heat/floorXXXXXXXXXXXX/3/target', where 3 is the output id and XXXXXXXXXXXX is the mac
+// Default is topics like 'heat/floorXXXXXXXXXXXX/ch3/target', where ch3 is channel CH3 on the
+// controller and XXXXXXXXXXXX is the mac
 const String   MQTT_PREFIX              = "heat/";       // include tailing '/' in prefix
 const String   MQTT_DEVICE_NAME         = "floor";       // only alfanumeric and no '/'
+const String   MQTT_CHANNEL_PREFIX      = "ch";          // channel part of the topics, followed by the channel number
 const String   MQTT_ONLINE              = "/online";      
 const String   MQTT_SUFFIX_CURRENT      = "/current";    // include heading '/' in all suffixes
 const String   MQTT_SUFFIX_SETPOINT_GET = "/target";
@@ -26,13 +28,16 @@ const String   MQTT_VALUE_MODE_MANUAL   = "heat";
 
 const String   MQTT_CLIENT = "Wavin-AHC-9000-mqtt";       // mqtt client_id prefix. Will be suffixed with Esp8266 mac to make it unique
 
+#ifndef WAVIN_FW_VERSION
+#define WAVIN_FW_VERSION "unknown"   // set by wavin_config.py from git
+#endif
+
 String mqttDeviceNameWithMac;
 String mqttClientWithMac;
 
 // Operating mode is controlled by the MQTT_SUFFIX_MODE_ topic.
 // When mode is set to MQTT_VALUE_MODE_MANUAL, temperature is set to the value of MQTT_SUFFIX_SETPOINT_
-// When mode is set to MQTT_VALUE_MODE_STANDBY, the following temperature will be used
-const float STANDBY_TEMPERATURE_DEG = 5.0;
+// When mode is set to MQTT_VALUE_MODE_STANDBY, the standby temperature stored in the controller is used
 
 const bool SWAP_SERIAL_PINS = true;
 // Time to wait for a Modbus reply. The controller normally answers within 50-60 ms.
@@ -92,19 +97,57 @@ String temperatureAsFloatString(uint16_t temperature)
 }
 
 
-uint8_t getIdFromTopic(char* topic)
+// ---------------------------------------------------------------------------
+// Channel numbering
+// MQTT and HomeAssistant use the channel numbers printed on the controller, CH1 to CH16.
+// The controller's Modbus registers use index 0 to 15. The rest of the code works with the
+// index, and converts to and from the number only through the functions below.
+// ---------------------------------------------------------------------------
+
+// Channel number 1-16 for a channel index 0-15
+uint8_t channelNumber(uint8_t channelIndex)
 {
-  unsigned int startIndex = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/").length();
-  int i = 0;
-  uint8_t result = 0;
+  return channelIndex + 1;
+}
 
-  while(topic[startIndex+i] != '/' && i<3)
+
+// "ch3" for channel index 2. Used in topics and unique ids.
+String channelId(uint8_t channelIndex)
+{
+  return MQTT_CHANNEL_PREFIX + String(channelNumber(channelIndex));
+}
+
+
+// Topic for a value of a channel, e.g. "heat/floorXXXXXXXXXXXX/ch3/target"
+String channelTopic(uint8_t channelIndex, const String &suffix)
+{
+  return MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channelId(channelIndex) + suffix;
+}
+
+
+// Find the channel index in a topic like "heat/floorXXXXXXXXXXXX/ch3/target_set".
+// Returns false when the topic does not hold a valid channel number 1-16.
+bool channelIndexFromTopic(const String &topic, uint8_t &channelIndex)
+{
+  String start = MQTT_PREFIX + mqttDeviceNameWithMac + "/" + MQTT_CHANNEL_PREFIX;
+  if (!topic.startsWith(start)) return false;
+
+  int end = topic.indexOf('/', start.length());
+  int digits = end - (int)start.length();
+  if (digits < 1 || digits > 2) return false;
+  if (topic[start.length()] == '0') return false;   // no leading zero, e.g. "ch03"
+
+  uint8_t number = 0;
+  for (int i = start.length(); i < end; i++)
   {
-    result = result * 10 + (topic[startIndex+i]-'0');
-    i++;
+    char c = topic[i];
+    if (c < '0' || c > '9') return false;
+    number = number * 10 + (c - '0');
   }
+  if (number < 1 || number > WavinController::NUMBER_OF_CHANNELS) return false;
 
-  return result;
+  channelIndex = number - 1;
+  return true;
 }
 
 
@@ -120,20 +163,21 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
   terminatedPayload[length] = 0;
   String payloadString = String(terminatedPayload);
 
-  uint8_t id = getIdFromTopic(topic);
+  uint8_t channelIndex;
+  if (!channelIndexFromTopic(topicString, channelIndex)) return;   // not a valid channel, ignore
 
   if(topicString.endsWith(MQTT_SUFFIX_SETPOINT_SET))
   {
     uint16_t target = temperatureFromString(payloadString);
-    wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, id, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, target);
+    wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, target);
   }
   else if(topicString.endsWith(MQTT_SUFFIX_MODE_SET))
   {
-    if(payloadString == MQTT_VALUE_MODE_MANUAL) 
+    if(payloadString == MQTT_VALUE_MODE_MANUAL)
     {
       wavinController.writeMaskedRegister(
         WavinController::CATEGORY_PACKED_DATA,
-        id,
+        channelIndex,
         WavinController::PACKED_DATA_CONFIGURATION,
         WavinController::PACKED_DATA_CONFIGURATION_MODE_MANUAL,
         ~WavinController::PACKED_DATA_CONFIGURATION_MODE_MASK);
@@ -141,8 +185,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
     else if (payloadString == MQTT_VALUE_MODE_STANDBY)
     {
       wavinController.writeMaskedRegister(
-        WavinController::CATEGORY_PACKED_DATA, 
-        id, 
+        WavinController::CATEGORY_PACKED_DATA,
+        channelIndex,
         WavinController::PACKED_DATA_CONFIGURATION, 
         WavinController::PACKED_DATA_CONFIGURATION_MODE_STANDBY, 
         ~WavinController::PACKED_DATA_CONFIGURATION_MODE_MASK);
@@ -186,47 +230,99 @@ void publishIfNewValue(String topic, String payload, uint16_t newValue, uint16_t
 }
 
 
-// Publish discovery messages for HomeAssistant
-// See https://www.home-assistant.io/docs/mqtt/discovery/
-void publishConfiguration(uint8_t channel)
+// ---------------------------------------------------------------------------
+// HomeAssistant device
+// All entities of the module (thermostat channels and diagnostics) belong to one device,
+// named after OTA_HOSTNAME.
+// ---------------------------------------------------------------------------
+
+// Device name for HomeAssistant from the network hostname
+String deviceDisplayName()
 {
-  String climateTopic = String("homeassistant/climate/" + mqttDeviceNameWithMac + "/" + channel + "/config");
-  String climateMessage = String(
-    "{\"name\": \"" +mqttDeviceNameWithMac + "_" + channel +  "_climate\", "
-    "\"unique_id\": \"" + mqttDeviceNameWithMac + "_" + channel +  "_climate_id\", "
-    "\"action_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_OUTPUT + "\", " 
-    "\"current_temperature_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_CURRENT + "\", " 
-    "\"temperature_command_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_SETPOINT_SET + "\", " 
-    "\"temperature_state_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_SETPOINT_GET + "\", " 
-    "\"mode_command_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_MODE_SET + "\", " 
-    "\"mode_state_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_MODE_GET + "\", " 
-    "\"modes\": [\"" + MQTT_VALUE_MODE_MANUAL + "\", \"" + MQTT_VALUE_MODE_STANDBY + "\"], " 
-    "\"availability_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE +"\", "
+  String name = String(OTA_HOSTNAME);
+  bool newWord = true;
+  for (unsigned int i = 0; i < name.length(); i++)
+  {
+    if (name[i] == '-')
+    {
+      name[i] = ' ';
+      newWord = true;
+    }
+    else
+    {
+      if (newWord) name[i] = toupper(name[i]);
+      newWord = false;
+    }
+  }
+  return name;
+}
+
+
+// The "device" part of a discovery message.
+String deviceJson()
+{
+  return String(
+    "\"device\": {"
+      "\"identifiers\": [\"" + mqttDeviceNameWithMac + "\"], "
+      "\"name\": \"" + deviceDisplayName() + "\", "
+      "\"manufacturer\": \"A-E-M-Wiz\", "
+      "\"model\": \"Wavin AHC 9000\", "
+      "\"sw_version\": \"" WAVIN_FW_VERSION "\", "
+      "\"configuration_url\": \"https://github.com/A-E-M-Wiz/SmartHome_WavinAHC9000\"}"
+  );
+}
+
+
+// Publish discovery messages for HomeAssistant
+// See https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery
+void publishConfiguration(uint8_t channelIndex)
+{
+  String id = mqttDeviceNameWithMac + "_" + channelId(channelIndex);   // e.g. floorXXXXXXXXXXXX_ch3
+  String name = "Channel " + String(channelNumber(channelIndex));      // HomeAssistant adds the device name in front
+  String availability = String(
+    "\"availability_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE + "\", "
     "\"payload_available\": \"True\", "
     "\"payload_not_available\": \"False\", "
+  );
+
+  String climateTopic = String("homeassistant/climate/" + mqttDeviceNameWithMac + "/" + channelId(channelIndex) + "/config");
+  // "~" is the base topic of the channel. HomeAssistant replaces "~" in the other topics with it,
+  // which keeps the message well below the MQTT buffer size.
+  String climateMessage = String(
+    "{\"name\": \"" + name + "\", "
+    "\"unique_id\": \"" + id + "_climate\", "
+    "\"~\": \"" + channelTopic(channelIndex, "") + "\", "
+    "\"action_topic\": \"~" + MQTT_SUFFIX_OUTPUT + "\", "
+    "\"current_temperature_topic\": \"~" + MQTT_SUFFIX_CURRENT + "\", "
+    "\"temperature_command_topic\": \"~" + MQTT_SUFFIX_SETPOINT_SET + "\", "
+    "\"temperature_state_topic\": \"~" + MQTT_SUFFIX_SETPOINT_GET + "\", "
+    "\"mode_command_topic\": \"~" + MQTT_SUFFIX_MODE_SET + "\", "
+    "\"mode_state_topic\": \"~" + MQTT_SUFFIX_MODE_GET + "\", "
+    "\"modes\": [\"" + MQTT_VALUE_MODE_MANUAL + "\", \"" + MQTT_VALUE_MODE_STANDBY + "\"], " +
+    availability +
     "\"min_temp\": \"" + String(MIN_TEMP, 1) + "\", "
     "\"max_temp\": \"" + String(MAX_TEMP, 1) + "\", "
     "\"temp_step\": \"" + String(TEMP_STEP, 1) + "\", "
-    "\"qos\": \"0\"}"
-  );
-  
-  String batteryTopic = String("homeassistant/sensor/" + mqttDeviceNameWithMac + "/" + channel + "/config");
-  String batteryMessage = String(
-    "{\"name\": \"" +mqttDeviceNameWithMac + "_" + channel +  "_battery\", "
-    "\"unique_id\": \"" + mqttDeviceNameWithMac + "_" + channel +  "_battery_id\", "
-    "\"state_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + "/battery\", " 
-    "\"availability_topic\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE +"\", "
-    "\"payload_available\": \"True\", "
-    "\"payload_not_available\": \"False\", "
-    "\"device_class\": \"battery\", "
-    "\"unit_of_measurement\": \"%\", "
-    "\"qos\": \"0\"}"
+    "\"qos\": \"0\", " +
+    deviceJson() + "}"
   );
 
-  mqttClient.publish(climateTopic.c_str(), climateMessage.c_str(), true);  
+  String batteryTopic = String("homeassistant/sensor/" + mqttDeviceNameWithMac + "/" + channelId(channelIndex) + "/config");
+  String batteryMessage = String(
+    "{\"name\": \"" + name + " battery\", "
+    "\"unique_id\": \"" + id + "_battery\", "
+    "\"state_topic\": \"" + channelTopic(channelIndex, MQTT_SUFFIX_BATTERY) + "\", " +
+    availability +
+    "\"device_class\": \"battery\", "
+    "\"unit_of_measurement\": \"%\", "
+    "\"qos\": \"0\", " +
+    deviceJson() + "}"
+  );
+
+  mqttClient.publish(climateTopic.c_str(), climateMessage.c_str(), true);
   mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true);
-  
-  configurationPublished[channel] = true;
+
+  configurationPublished[channelIndex] = true;
 }
 
 
@@ -268,40 +364,12 @@ const DiagSensor DIAG_SENSORS[] = {
 };
 
 
-// Device name for HomeAssistant from the network hostname
-String deviceDisplayName()
-{
-  String name = String(OTA_HOSTNAME);
-  bool newWord = true;
-  for (unsigned int i = 0; i < name.length(); i++)
-  {
-    if (name[i] == '-')
-    {
-      name[i] = ' ';
-      newWord = true;
-    }
-    else
-    {
-      if (newWord) name[i] = toupper(name[i]);
-      newWord = false;
-    }
-  }
-  return name;
-}
-
-
 // Discovery messages for the diagnostic sensors. Returns true when all were sent.
 bool publishDiagnosticsConfiguration()
 {
   String stateTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_DIAG);
   String availabilityTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE);
-  String device = String(
-    "\"device\": {"
-      "\"identifiers\": [\"" + mqttDeviceNameWithMac + "\"], "
-      "\"name\": \"" + deviceDisplayName() + "\", "
-      "\"manufacturer\": \"Wavin\", "
-      "\"model\": \"AHC 9000\"}"
-  );
+  String device = deviceJson();
 
   bool allSent = true;
   for (const DiagSensor &sensor : DIAG_SENSORS)
@@ -359,7 +427,8 @@ void publishDiagnostics()
     ", \"errors\": " + String(wavinController.errorCount) +
     ", \"last_exception\": " + String(wavinController.lastExceptionCode) +
     // Timeouts per register category, timeouts with a partial reply, and the last timed out
-    // request as "category/page/index function bytes_received"
+    // request as "category/page/index function bytes_received". These are Modbus values, so the
+    // page of a channel register is the channel index 0-15, not the channel number.
     ", \"timeouts_elements\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_ELEMENTS]) +
     ", \"timeouts_packed_data\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_PACKED_DATA]) +
     ", \"timeouts_channels\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_CHANNELS]) +
@@ -468,7 +537,7 @@ void loop()
       bool checkUnusedChannels = (millis() - lastUnusedChannelCheck >= UNUSED_CHANNEL_CHECK_MS);
       if (checkUnusedChannels) lastUnusedChannelCheck = millis();
 
-      for(uint8_t channel = 0; channel < WavinController::NUMBER_OF_CHANNELS; channel++)
+      for(uint8_t channelIndex = 0; channelIndex < WavinController::NUMBER_OF_CHANNELS; channelIndex++)
       {
         // Answer OTA requests, and process incoming MQTT messages and keep the connection alive,
         // also during the long poll over all channels. Done first, so it runs for every channel.
@@ -478,12 +547,12 @@ void loop()
             return;
         }
 
-        if (channelState[channel] == CHANNEL_UNUSED && !checkUnusedChannels)
+        if (channelState[channelIndex] == CHANNEL_UNUSED && !checkUnusedChannels)
         {
           continue;
         }
 
-        if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channel, WavinController::CHANNELS_PRIMARY_ELEMENT, 1, registers))
+        if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channelIndex, WavinController::CHANNELS_PRIMARY_ELEMENT, 1, registers))
         {
           uint16_t primaryElement = registers[0] & WavinController::CHANNELS_PRIMARY_ELEMENT_ELEMENT_MASK;
           bool allThermostatsLost = registers[0] & WavinController::CHANNELS_PRIMARY_ELEMENT_ALL_TP_LOST_MASK;
@@ -491,58 +560,56 @@ void loop()
           if(primaryElement==0)
           {
               // Channel not used
-              channelState[channel] = CHANNEL_UNUSED;
+              channelState[channelIndex] = CHANNEL_UNUSED;
               continue;
           }
-          channelState[channel] = CHANNEL_USED;
+          channelState[channelIndex] = CHANNEL_USED;
 
-          if(!configurationPublished[channel])
+          if(!configurationPublished[channelIndex])
           {
-            uint16_t standbyTemperature = STANDBY_TEMPERATURE_DEG * 10;
-            wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, channel, WavinController::PACKED_DATA_STANDBY_TEMPERATURE, standbyTemperature);
-            publishConfiguration(channel);
+            publishConfiguration(channelIndex);
           }
 
           // Read the current setpoint programmed for channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channel, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, 1, registers))
+          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, 1, registers))
           {
             uint16_t setpoint = registers[0];
 
-            String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_SETPOINT_GET);
+            String topic = channelTopic(channelIndex, MQTT_SUFFIX_SETPOINT_GET);
             String payload = temperatureAsFloatString(setpoint);
 
-            publishIfNewValue(topic, payload, setpoint, &(lastSentValues[channel].setpoint));
+            publishIfNewValue(topic, payload, setpoint, &(lastSentValues[channelIndex].setpoint));
           }
 
           // Read the current mode for the channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channel, WavinController::PACKED_DATA_CONFIGURATION, 1, registers))
+          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_CONFIGURATION, 1, registers))
           {
             uint16_t mode = registers[0] & WavinController::PACKED_DATA_CONFIGURATION_MODE_MASK; 
 
-            String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_MODE_GET);
+            String topic = channelTopic(channelIndex, MQTT_SUFFIX_MODE_GET);
             if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_STANDBY)
             {
-              publishIfNewValue(topic, MQTT_VALUE_MODE_STANDBY, mode, &(lastSentValues[channel].mode));
+              publishIfNewValue(topic, MQTT_VALUE_MODE_STANDBY, mode, &(lastSentValues[channelIndex].mode));
             }
             else if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_MANUAL)
             {
-              publishIfNewValue(topic, MQTT_VALUE_MODE_MANUAL, mode, &(lastSentValues[channel].mode));
+              publishIfNewValue(topic, MQTT_VALUE_MODE_MANUAL, mode, &(lastSentValues[channelIndex].mode));
             }            
           }
 
           // Read the current status of the output for channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channel, WavinController::CHANNELS_TIMER_EVENT, 1, registers))
+          if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channelIndex, WavinController::CHANNELS_TIMER_EVENT, 1, registers))
           {
             uint16_t status = registers[0] & WavinController::CHANNELS_TIMER_EVENT_OUTP_ON_MASK;
 
-            String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_OUTPUT);
+            String topic = channelTopic(channelIndex, MQTT_SUFFIX_OUTPUT);
             String payload;
             if (status & WavinController::CHANNELS_TIMER_EVENT_OUTP_ON_MASK)
               payload = "heating";
             else
               payload = "off";
 
-            publishIfNewValue(topic, payload, status, &(lastSentValues[channel].status));
+            publishIfNewValue(topic, payload, status, &(lastSentValues[channelIndex].status));
           }
 
           // If a thermostat for the channel is connected to the controller
@@ -555,15 +622,15 @@ void loop()
               uint16_t temperature = registers[WavinController::ELEMENTS_AIR_TEMPERATURE];
               uint16_t battery = registers[WavinController::ELEMENTS_BATTERY_STATUS]; // In 10% steps
 
-              String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_CURRENT);
+              String topic = channelTopic(channelIndex, MQTT_SUFFIX_CURRENT);
               String payload = temperatureAsFloatString(temperature);
 
-              publishIfNewValue(topic, payload, temperature, &(lastSentValues[channel].temperature));
+              publishIfNewValue(topic, payload, temperature, &(lastSentValues[channelIndex].temperature));
 
-              topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + "/" + channel + MQTT_SUFFIX_BATTERY);
+              topic = channelTopic(channelIndex, MQTT_SUFFIX_BATTERY);
               payload = String(battery*10);
 
-              publishIfNewValue(topic, payload, battery, &(lastSentValues[channel].battery));
+              publishIfNewValue(topic, payload, battery, &(lastSentValues[channelIndex].battery));
             }
           }
         }

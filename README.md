@@ -151,16 +151,16 @@ mqtt:
 ```
 You will then get a climate and a battery sensor device for each configured output on the controller.
 
-If you don't like auto discovery, you can add the entries manually. Create an entry for each output you want to control. Replace the number 0 in the topics with the id of the output and XXXXXXXXXXXX with the MAC of the Esp8266 (can be determined with the mosquitto_sub command shown above)
+If you don't like auto discovery, you can add the entries manually. Create an entry for each channel you want to control. Replace `ch1` in the topics with the channel as numbered on the controller (`ch1` to `ch16` for CH1 to CH16) and XXXXXXXXXXXX with the MAC of the Esp8266 (can be determined with the mosquitto_sub command shown above)
 ```
 climate wavinAhc9000:
   - platform: mqtt
     name: floor_kitchen
-    current_temperature_topic: "heat/floorXXXXXXXXXXXX/0/current"
-    temperature_command_topic: "heat/floorXXXXXXXXXXXX/0/target_set"
-    temperature_state_topic: "heat/floorXXXXXXXXXXXX/0/target"
-    mode_command_topic: "heat/floorXXXXXXXXXXXX/0/mode_set"
-    mode_state_topic: "heat/floorXXXXXXXXXXXX/0/mode"
+    current_temperature_topic: "heat/floorXXXXXXXXXXXX/ch1/current"
+    temperature_command_topic: "heat/floorXXXXXXXXXXXX/ch1/target_set"
+    temperature_state_topic: "heat/floorXXXXXXXXXXXX/ch1/target"
+    mode_command_topic: "heat/floorXXXXXXXXXXXX/ch1/mode_set"
+    mode_state_topic: "heat/floorXXXXXXXXXXXX/ch1/mode"
     modes:
       - "heat"
       - "off"
@@ -171,7 +171,7 @@ climate wavinAhc9000:
 
 sensor wavinBattery:
   - platform: mqtt
-    state_topic: "heat/floorXXXXXXXXXXXX/0/battery"
+    state_topic: "heat/floorXXXXXXXXXXXX/ch1/battery"
     availability_topic: "heat/floorXXXXXXXXXXXX/online"
     payload_available: "True"
     payload_not_available: "False"
