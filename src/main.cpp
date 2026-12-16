@@ -1,7 +1,11 @@
 #include <ESP8266WiFi.h>
+#include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include "WavinController.h"
 #include "PrivateConfig.h"
+
+// OTA_PASSWORD and OTA_HOSTNAME are set in PrivateConfig.h. wavin_config.py stops the build if they are not filled in.
+bool otaStarted = false;
 
 // MQTT defines
 // Esp8266 MAC will be added to the device name, to ensure unique topics
@@ -222,6 +226,13 @@ void setup()
 
   mqttClient.setServer(MQTT_SERVER.c_str(), MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
+
+  // Network hostname, must be set before WiFi.begin()
+  WiFi.hostname(OTA_HOSTNAME);
+
+  // OTA updates over WiFi. Started in loop() once WiFi is connected.
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
 }
 
 
@@ -237,6 +248,14 @@ void loop()
 
   if (WiFi.status() == WL_CONNECTED)
   {
+    // OTA must work even when MQTT is not connected, so it is handled before MQTT
+    if (!otaStarted)
+    {
+      ArduinoOTA.begin();
+      otaStarted = true;
+    }
+    ArduinoOTA.handle();
+
     if (!mqttClient.connected())
     {
       String will = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE);
@@ -273,6 +292,10 @@ void loop()
 
       for(uint8_t channel = 0; channel < WavinController::NUMBER_OF_CHANNELS; channel++)
       {
+        // Answer OTA requests also during the long poll over all channels.
+        // Called first, so it also runs for unused channels.
+        ArduinoOTA.handle();
+
         if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channel, WavinController::CHANNELS_PRIMARY_ELEMENT, 1, registers))
         {
           uint16_t primaryElement = registers[0] & WavinController::CHANNELS_PRIMARY_ELEMENT_ELEMENT_MASK;
