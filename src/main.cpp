@@ -90,12 +90,11 @@ const unsigned long UNUSED_CHANNEL_CHECK_MS = 60UL * 60 * 1000;
 unsigned long lastUnusedChannelCheck = 0;
 
 
-// Read a float value from a non zero terminated array of bytes and
-// return 10 times the value as an integer
+// Temperature in degrees as text, e.g. "20.5", to 10 times the value as an integer, rounded
 uint16_t temperatureFromString(String payload)
 {
   float targetf = payload.toFloat();
-  return (unsigned short)(targetf * 10);
+  return (uint16_t)lroundf(targetf * 10);
 }
 
 
@@ -188,6 +187,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
   if(topicString.endsWith(MQTT_SUFFIX_SETPOINT_SET))
   {
+    // Setpoints outside MIN_TEMP to MAX_TEMP, also empty or not a number, are ignored
+    float value = payloadString.toFloat();
+    if (value < MIN_TEMP || value > MAX_TEMP) return;
+
     uint16_t target = temperatureFromString(payloadString);
     wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, target);
   }
@@ -759,7 +762,7 @@ void loop()
           if(!allThermostatsLost)
           {
             // Read values from the primary thermostat connected to this channel
-            // Primary element from controller is returned as index+1, so 1 i subtracted here to read the correct element
+            // Primary element from controller is returned as index+1, so 1 is subtracted here to read the correct element
             // Reads the air temperature, and on to the battery status for battery thermostats.
             const uint8_t first = WavinController::ELEMENTS_AIR_TEMPERATURE;
             const uint8_t count = THERMOSTAT_BATTERY ? WavinController::ELEMENTS_BATTERY_STATUS - first + 1 : 1;

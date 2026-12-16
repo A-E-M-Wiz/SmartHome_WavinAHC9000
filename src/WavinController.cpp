@@ -38,7 +38,7 @@ unsigned int WavinController::calculateCRC(uint8_t *frame, uint8_t bufferSize)
 }
 
 
-bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
+bool WavinController::recieve(uint16_t *reply, uint8_t replySize, uint8_t cmdtype)
 {
   uint8_t buffer[RECIEVE_BUFFER_SIZE];
   uint8_t n = 0;
@@ -82,8 +82,8 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
         unsigned long replyTime = millis() - start_time;
         if (replyTime > maxReplyTime_ms) maxReplyTime_ms = replyTime;
 
-        // CRC ok, copy to reply buffer
-        for (int j = 0; j < buffer[2] / 2; j++)
+        // CRC ok, copy to reply buffer, at most replySize registers
+        for (int j = 0; j < buffer[2] / 2 && j < replySize; j++)
         {
           reply[j] = (buffer[3 + j * 2] << 8) + buffer[4 + j * 2];
         }
@@ -106,15 +106,15 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
 // Send a request and wait for the reply. Some requests get no reply at all, so a request without
 // a valid reply is sent once more. An error reply from the controller is not retried, because it
 // would give the same answer again. Repeating a write is safe: it writes the same value again.
-bool WavinController::transaction(uint8_t *message, uint8_t length, uint16_t *reply, uint8_t cmdtype)
+bool WavinController::transaction(uint8_t *message, uint8_t length, uint16_t *reply, uint8_t replySize, uint8_t cmdtype)
 {
   transmit(message, length);
-  if (recieve(reply, cmdtype)) return true;
+  if (recieve(reply, replySize, cmdtype)) return true;
   if (lastReplyWasError) return false;
 
   retryCount++;
   transmit(message, length);
-  if (recieve(reply, cmdtype))
+  if (recieve(reply, replySize, cmdtype))
   {
     retrySuccessCount++;
     return true;
@@ -154,7 +154,7 @@ bool WavinController::readRegisters(uint8_t category, uint8_t page, uint8_t inde
   requestCategory = category;
   requestPage = page;
   requestIndex = index;
-  return transaction(message, 8, reply, MODBUS_READ_REGISTER);
+  return transaction(message, 8, reply, count, MODBUS_READ_REGISTER);
 }
 
 
@@ -180,7 +180,7 @@ bool WavinController::writeRegister(uint8_t category, uint8_t page, uint8_t inde
   requestPage = page;
   requestIndex = index;
   uint16_t reply[1];
-  return transaction(message, 10, reply, MODBUS_WRITE_REGISTER); // Reply content is not checked
+  return transaction(message, 10, reply, 1, MODBUS_WRITE_REGISTER); // Reply content is not checked
 }
 
 bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value, uint16_t mask)
@@ -207,5 +207,5 @@ bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_
   requestPage = page;
   requestIndex = index;
   uint16_t reply[1];
-  return transaction(message, 12, reply, MODBUS_WRITE_MASKED_REGISTER); // Reply content is not checked
+  return transaction(message, 12, reply, 1, MODBUS_WRITE_MASKED_REGISTER); // Reply content is not checked
 }

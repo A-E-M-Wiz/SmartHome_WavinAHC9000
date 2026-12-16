@@ -59,9 +59,9 @@ class WavinController
     uint8_t requestPage = 0;
     uint8_t requestIndex = 0;
     bool lastReplyWasError = false;  // the last reply was an error reply from the controller
-    bool transaction(uint8_t *message, uint8_t length, uint16_t *reply, uint8_t cmdtype);
+    bool transaction(uint8_t *message, uint8_t length, uint16_t *reply, uint8_t replySize, uint8_t cmdtype);
     void transmit(uint8_t *data, uint8_t lenght);
-    bool recieve(uint16_t *reply, uint8_t cmdtype);
+    bool recieve(uint16_t *reply, uint8_t replySize, uint8_t cmdtype);   // replySize: registers that fit in reply
     unsigned int calculateCRC(unsigned char *frame, unsigned char bufferSize);
 
     const uint8_t MODBUS_DEVICE = 0x01;
