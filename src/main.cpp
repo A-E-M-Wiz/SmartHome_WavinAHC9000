@@ -65,6 +65,14 @@ const uint16_t LAST_VALUE_UNKNOWN = 0xFFFF;
 
 bool configurationPublished[WavinController::NUMBER_OF_CHANNELS];
 
+// Channels without a thermostat do not change during normal use, so they are not read on
+// every poll. All channels are read at start, and unused channels again once an hour, so a
+// thermostat learned into a new channel shows up within an hour without a restart.
+enum ChannelState : uint8_t { CHANNEL_UNKNOWN, CHANNEL_USED, CHANNEL_UNUSED };
+ChannelState channelState[WavinController::NUMBER_OF_CHANNELS];   // all CHANNEL_UNKNOWN at start
+const unsigned long UNUSED_CHANNEL_CHECK_MS = 60UL * 60 * 1000;
+unsigned long lastUnusedChannelCheck = 0;
+
 
 // Read a float value from a non zero terminated array of bytes and
 // return 10 times the value as an integer
@@ -221,6 +229,139 @@ void publishConfiguration(uint8_t channel)
 }
 
 
+// ---------------------------------------------------------------------------
+// Diagnostics
+// Published once a minute as one retained JSON message to heat/floorXXXXXXXXXXXX/diag.
+// Maximum values and counters are since start of the module. HomeAssistant shows them as
+// diagnostic sensors on the device named after OTA_HOSTNAME.
+// ---------------------------------------------------------------------------
+const String   MQTT_SUFFIX_DIAG = "/diag";
+const unsigned long DIAG_PUBLISH_INTERVAL_MS = 60UL * 1000;
+
+unsigned long lastPollTime_ms = 0;
+unsigned long maxPollTime_ms = 0;
+uint32_t mqttConnectCount = 0;
+uint64_t uptime_ms = 0;
+unsigned long lastUptimeUpdate = 0;
+unsigned long lastDiagPublish = 0;
+bool diagPublishNow = false;
+bool diagDiscoveryPublished = false;
+
+struct DiagSensor {
+  const char *key;          // field in the diagnostics JSON
+  const char *name;         // name shown in HomeAssistant
+  const char *unit;         // "" for none
+  const char *deviceClass;  // "" for none
+  const char *stateClass;
+};
+
+const DiagSensor DIAG_SENSORS[] = {
+  {"poll_ms",         "Poll time",         "ms",  "duration",        "measurement"},
+  {"poll_max_ms",     "Poll time max",     "ms",  "duration",        "measurement"},
+  {"reply_max_ms",    "Modbus reply max",  "ms",  "duration",        "measurement"},
+  {"timeouts",        "Modbus timeouts",   "",    "",                "total_increasing"},
+  {"errors",          "Modbus errors",     "",    "",                "total_increasing"},
+  {"mqtt_reconnects", "MQTT reconnects",   "",    "",                "total_increasing"},
+  {"uptime_s",        "Uptime",            "s",   "duration",        "total_increasing"},
+  {"wifi_rssi",       "WiFi signal",       "dBm", "signal_strength", "measurement"},
+};
+
+
+// Device name for HomeAssistant from the network hostname
+String deviceDisplayName()
+{
+  String name = String(OTA_HOSTNAME);
+  bool newWord = true;
+  for (unsigned int i = 0; i < name.length(); i++)
+  {
+    if (name[i] == '-')
+    {
+      name[i] = ' ';
+      newWord = true;
+    }
+    else
+    {
+      if (newWord) name[i] = toupper(name[i]);
+      newWord = false;
+    }
+  }
+  return name;
+}
+
+
+// Discovery messages for the diagnostic sensors. Returns true when all were sent.
+bool publishDiagnosticsConfiguration()
+{
+  String stateTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_DIAG);
+  String availabilityTopic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE);
+  String device = String(
+    "\"device\": {"
+      "\"identifiers\": [\"" + mqttDeviceNameWithMac + "\"], "
+      "\"name\": \"" + deviceDisplayName() + "\", "
+      "\"manufacturer\": \"Wavin\", "
+      "\"model\": \"AHC 9000\"}"
+  );
+
+  bool allSent = true;
+  for (const DiagSensor &sensor : DIAG_SENSORS)
+  {
+    String topic = String("homeassistant/sensor/" + mqttDeviceNameWithMac + "/diag_" + sensor.key + "/config");
+    String message = String(
+      "{\"name\": \"" + String(sensor.name) + "\", "
+      "\"unique_id\": \"" + mqttDeviceNameWithMac + "_diag_" + sensor.key + "\", "
+      "\"state_topic\": \"" + stateTopic + "\", "
+      "\"value_template\": \"{{ value_json." + sensor.key + " }}\", "
+      "\"entity_category\": \"diagnostic\", "
+      "\"state_class\": \"" + sensor.stateClass + "\", "
+      "\"availability_topic\": \"" + availabilityTopic + "\", "
+      "\"payload_available\": \"True\", "
+      "\"payload_not_available\": \"False\", "
+    );
+    if (strlen(sensor.unit) > 0)        message += "\"unit_of_measurement\": \"" + String(sensor.unit) + "\", ";
+    if (strlen(sensor.deviceClass) > 0) message += "\"device_class\": \"" + String(sensor.deviceClass) + "\", ";
+    message += device + "}";
+
+    if (!mqttClient.publish(topic.c_str(), message.c_str(), true)) allSent = false;
+  }
+  return allSent;
+}
+
+
+// Publish the diagnostics JSON once a minute, and right after (re)connecting to MQTT
+void publishDiagnostics()
+{
+  // Uptime counted in 64 bit, so it is correct also after millis() wraps around (49 days)
+  unsigned long now = millis();
+  uptime_ms += now - lastUptimeUpdate;
+  lastUptimeUpdate = now;
+
+  if (!mqttClient.connected()) return;
+
+  if (!diagDiscoveryPublished)
+  {
+    diagDiscoveryPublished = publishDiagnosticsConfiguration();
+  }
+
+  if (!diagPublishNow && (now - lastDiagPublish < DIAG_PUBLISH_INTERVAL_MS)) return;
+  diagPublishNow = false;
+  lastDiagPublish = now;
+
+  String topic = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_DIAG);
+  String payload = String(
+    "{\"uptime_s\": " + String((uint32_t)(uptime_ms / 1000)) +
+    ", \"poll_ms\": " + String(lastPollTime_ms) +
+    ", \"poll_max_ms\": " + String(maxPollTime_ms) +
+    ", \"reply_max_ms\": " + String(wavinController.maxReplyTime_ms) +
+    ", \"timeouts\": " + String(wavinController.timeoutCount) +
+    ", \"errors\": " + String(wavinController.errorCount) +
+    ", \"last_exception\": " + String(wavinController.lastExceptionCode) +
+    ", \"mqtt_reconnects\": " + String(mqttConnectCount > 0 ? mqttConnectCount - 1 : 0) +
+    ", \"wifi_rssi\": " + String(WiFi.RSSI()) + "}"
+  );
+  mqttClient.publish(topic.c_str(), payload.c_str(), true);
+}
+
+
 void setup()
 {
   uint8_t mac[6];
@@ -287,6 +428,9 @@ void loop()
 
           // Forces resending of all parameters to server
           resetLastSentValues();
+
+          mqttConnectCount++;
+          diagPublishNow = true;
       }
       else
       {
@@ -304,13 +448,26 @@ void loop()
     {
       lastUpdateTime = millis();
 
+      unsigned long pollStart = millis();
       uint16_t registers[11];
+
+      bool checkUnusedChannels = (millis() - lastUnusedChannelCheck >= UNUSED_CHANNEL_CHECK_MS);
+      if (checkUnusedChannels) lastUnusedChannelCheck = millis();
 
       for(uint8_t channel = 0; channel < WavinController::NUMBER_OF_CHANNELS; channel++)
       {
-        // Answer OTA requests also during the long poll over all channels.
-        // Called first, so it also runs for unused channels.
+        // Answer OTA requests, and process incoming MQTT messages and keep the connection alive,
+        // also during the long poll over all channels. Done first, so it runs for every channel.
         ArduinoOTA.handle();
+        if(!mqttClient.loop())
+        {
+            return;
+        }
+
+        if (channelState[channel] == CHANNEL_UNUSED && !checkUnusedChannels)
+        {
+          continue;
+        }
 
         if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channel, WavinController::CHANNELS_PRIMARY_ELEMENT, 1, registers))
         {
@@ -320,8 +477,10 @@ void loop()
           if(primaryElement==0)
           {
               // Channel not used
+              channelState[channel] = CHANNEL_UNUSED;
               continue;
           }
+          channelState[channel] = CHANNEL_USED;
 
           if(!configurationPublished[channel])
           {
@@ -392,15 +551,14 @@ void loop()
 
               publishIfNewValue(topic, payload, battery, &(lastSentValues[channel].battery));
             }
-          }         
-        }
-
-        // Process incomming messages and maintain connection to the server
-        if(!mqttClient.loop())
-        {
-            return;
+          }
         }
       }
+
+      lastPollTime_ms = millis() - pollStart;
+      if (lastPollTime_ms > maxPollTime_ms) maxPollTime_ms = lastPollTime_ms;
     }
+
+    publishDiagnostics();
   }
 }
