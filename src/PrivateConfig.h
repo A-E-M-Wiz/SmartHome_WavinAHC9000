@@ -18,15 +18,15 @@ const char     OTA_PASSWORD[] = "Enter OTA password here";
 #if WAVIN_MODULE == 1
 const String   MQTT_USER      = "Enter mqtt username for module 1 here";
 const String   MQTT_PASS      = "Enter mqtt password for module 1 here";
-const char     OTA_HOSTNAME[] = "Enter DNS hostname for module 1 here";
+const char     OTA_HOSTNAME[] = "Enter a new hostname of your choice for module 1 here";
 #elif WAVIN_MODULE == 2
 const String   MQTT_USER      = "Enter mqtt username for module 2 here";
 const String   MQTT_PASS      = "Enter mqtt password for module 2 here";
-const char     OTA_HOSTNAME[] = "Enter DNS hostname for module 2 here";
+const char     OTA_HOSTNAME[] = "Enter a new hostname of your choice for module 2 here";
 #else
 #error "No module selected: build with -e module1 or -e module2 (see platformio.ini)"
 #endif
 
-const float    MIN_TEMP    = 10.0;                              // minimum temperature to set
+const float    MIN_TEMP    = 10.0;                             // minimum temperature to set
 const float    MAX_TEMP    = 35.0;                             // maximum temperature to set
 const float    TEMP_STEP   = 0.5;                              // the temperature step size, either 0.5 or 1.0
