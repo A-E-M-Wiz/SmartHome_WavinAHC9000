@@ -149,7 +149,7 @@ mqtt:
   discovery: true
   discovery_prefix: homeassistant
 ```
-You will then get a climate and a battery sensor device for each configured output on the controller.
+You will then get a climate entity for each channel in use on the controller. For battery thermostats, set `THERMOSTAT_BATTERY` to `true` in `src/main.cpp` to also get a battery sensor for each channel.
 
 If you don't like auto discovery, you can add the entries manually. Create an entry for each channel you want to control. Replace `ch1` in the topics with the channel as numbered on the controller (`ch1` to `ch16` for CH1 to CH16) and XXXXXXXXXXXX with the MAC of the Esp8266 (can be determined with the mosquitto_sub command shown above)
 ```

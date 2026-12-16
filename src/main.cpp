@@ -42,6 +42,9 @@ String mqttClientWithMac;
 // When mode is set to MQTT_VALUE_MODE_STANDBY, the standby temperature stored in the controller is used
 
 const bool SWAP_SERIAL_PINS = true;
+// Set to true for battery thermostats, to show their battery level in HomeAssistant.
+// False for wired thermostats, which have no battery.
+const bool THERMOSTAT_BATTERY = false;
 // Time to wait for a Modbus reply. The controller normally answers within 50-60 ms.
 const uint16_t RECIEVE_TIMEOUT_MS = 250;
 WavinController wavinController(SWAP_SERIAL_PINS, RECIEVE_TIMEOUT_MS);
@@ -327,20 +330,23 @@ void publishConfiguration(uint8_t channelIndex)
     deviceJson() + "}"
   );
 
-  String batteryTopic = String("homeassistant/sensor/" + mqttDeviceNameWithMac + "/" + channelId(channelIndex) + "/config");
-  String batteryMessage = String(
-    "{\"name\": \"" + name + " battery\", "
-    "\"unique_id\": \"" + id + "_battery\", "
-    "\"state_topic\": \"" + channelTopic(channelIndex, MQTT_SUFFIX_BATTERY) + "\", " +
-    availability +
-    "\"device_class\": \"battery\", "
-    "\"unit_of_measurement\": \"%\", "
-    "\"qos\": \"0\", " +
-    deviceJson() + "}"
-  );
-
   mqttClient.publish(climateTopic.c_str(), climateMessage.c_str(), true);
-  mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true);
+
+  if (THERMOSTAT_BATTERY)
+  {
+    String batteryTopic = String("homeassistant/sensor/" + mqttDeviceNameWithMac + "/" + channelId(channelIndex) + "/config");
+    String batteryMessage = String(
+      "{\"name\": \"" + name + " battery\", "
+      "\"unique_id\": \"" + id + "_battery\", "
+      "\"state_topic\": \"" + channelTopic(channelIndex, MQTT_SUFFIX_BATTERY) + "\", " +
+      availability +
+      "\"device_class\": \"battery\", "
+      "\"unit_of_measurement\": \"%\", "
+      "\"qos\": \"0\", " +
+      deviceJson() + "}"
+    );
+    mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true);
+  }
 
   configurationPublished[channelIndex] = true;
 }
@@ -752,22 +758,29 @@ void loop()
           // If a thermostat for the channel is connected to the controller
           if(!allThermostatsLost)
           {
-            // Read values from the primary thermostat connected to this channel 
+            // Read values from the primary thermostat connected to this channel
             // Primary element from controller is returned as index+1, so 1 i subtracted here to read the correct element
-            if (wavinController.readRegisters(WavinController::CATEGORY_ELEMENTS, primaryElement-1, 0, 11, registers))
+            // Reads the air temperature, and on to the battery status for battery thermostats.
+            const uint8_t first = WavinController::ELEMENTS_AIR_TEMPERATURE;
+            const uint8_t count = THERMOSTAT_BATTERY ? WavinController::ELEMENTS_BATTERY_STATUS - first + 1 : 1;
+            if (wavinController.readRegisters(WavinController::CATEGORY_ELEMENTS, primaryElement-1, first, count, registers))
             {
-              uint16_t temperature = registers[WavinController::ELEMENTS_AIR_TEMPERATURE];
-              uint16_t battery = registers[WavinController::ELEMENTS_BATTERY_STATUS]; // In 10% steps
+              uint16_t temperature = registers[0];
 
               String topic = channelTopic(channelIndex, MQTT_SUFFIX_CURRENT);
               String payload = temperatureAsFloatString(temperature);
 
               publishIfNewValue(topic, payload, temperature, &(lastSentValues[channelIndex].temperature));
 
-              topic = channelTopic(channelIndex, MQTT_SUFFIX_BATTERY);
-              payload = String(battery*10);
+              if (THERMOSTAT_BATTERY)
+              {
+                uint16_t battery = registers[WavinController::ELEMENTS_BATTERY_STATUS - first]; // In 10% steps
 
-              publishIfNewValue(topic, payload, battery, &(lastSentValues[channelIndex].battery));
+                topic = channelTopic(channelIndex, MQTT_SUFFIX_BATTERY);
+                payload = String(battery*10);
+
+                publishIfNewValue(topic, payload, battery, &(lastSentValues[channelIndex].battery));
+              }
             }
           }
         }
