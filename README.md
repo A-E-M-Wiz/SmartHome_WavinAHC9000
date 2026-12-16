@@ -80,14 +80,37 @@ In fact, the Flash BTN can be used as an Input BTN. Set ````pinMode(0, INPUT_PUL
 <br>
 
 ### Configuration
-src/PrivateConfig.h contains 5 constants, that should be changed to fit your own setup.
+All private settings are entered in `src/PrivateConfig.h`.
 
-`WIFI_SSID`, `WIFI_PASS`, `MQTT_SERVER`, `MQTT_USER`, and `MQTT_PASS`.
+The project supports more than one module, because each Wavin AHC 9000 controller needs its own ESP8266 module. An installation with two controllers (for example one per floor heating manifold) therefore needs two modules. They run the same firmware, but each needs its own MQTT login and network hostname. MQTT topics are kept apart automatically by the module's MAC address. To add a third module, copy a module block in `PrivateConfig.h` and the `module2`/`module2_ota` environments in `platformio.ini`, and change the number to 3.
+
+- Shared by all modules: `WIFI_SSID`, `WIFI_PASS`, `MQTT_SERVER` and `OTA_PASSWORD` (letters and digits only).
+- One block per module: `MQTT_USER`, `MQTT_PASS` and `OTA_HOSTNAME` (a network device name of your choice).
+
+The build stops with an error while a value for the selected module is still a placeholder (checked by `wavin_config.py`).
 
 <br>
 
-### Compiling
-Using Visual Studio Code, open the directory containing `platformio.ini` from this project, and click build/upload. If you use a different board than nodemcu, remember to change the `board` variable in `platformio.ini`.
+### Compiling using Visual Studio Code
+Using Visual Studio Code, open the directory containing `platformio.ini` from this project. There is a build environment per module: `module1` and `module2` (upload over USB), and `module1_ota` and `module2_ota` (upload over WiFi). If you only have one module, use `module1`. If you use a different board than nodemcu, remember to change the `board` variable in `platformio.ini`.
+
+<br>
+
+### Compiling using Claude Code
+Instead of Visual Studio Code, you can let [Claude Code](https://claude.com/claude-code) build and flash the firmware. Open Claude Code in the project folder and ask it to build and flash. You don't need Visual Studio Code for this. Claude Code installs PlatformIO Core and the ESP8266 build tools when needed, but the USB driver (see Setup) must be installed by you.
+
+<br>
+
+### OTA updates (over WiFi)
+The firmware supports OTA (over-the-air) updates, so a module can be updated without removing it from the Wavin controller.
+
+1. The first time, flash the module over USB: `pio run -e module1 -t upload`. Unplug the RJ45 cable first, so the module is not powered from both USB and the Wavin controller.
+2. After that, update it over WiFi while it is in service: `pio run -e module1_ota -t upload`. The module is found by its `OTA_HOSTNAME`. If the name cannot be resolved, add `--upload-port <ip address>`.
+
+Good to know:
+- The PC must allow incoming connections for Python on private networks (Windows Firewall asks the first time), because the module connects back to the PC during the upload.
+- If an update is interrupted, the module keeps running the old firmware.
+- The module disconnects from MQTT during the update and reconnects after the restart.
 
 <br>
 
