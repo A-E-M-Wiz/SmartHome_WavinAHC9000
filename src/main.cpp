@@ -319,6 +319,8 @@ bool publishDiagnosticsConfiguration()
     );
     if (strlen(sensor.unit) > 0)        message += "\"unit_of_measurement\": \"" + String(sensor.unit) + "\", ";
     if (strlen(sensor.deviceClass) > 0) message += "\"device_class\": \"" + String(sensor.deviceClass) + "\", ";
+    // All diagnostics fields, also those without their own sensor, as attributes of the timeouts sensor
+    if (strcmp(sensor.key, "timeouts") == 0) message += "\"json_attributes_topic\": \"" + stateTopic + "\", ";
     message += device + "}";
 
     if (!mqttClient.publish(topic.c_str(), message.c_str(), true)) allSent = false;
@@ -355,6 +357,15 @@ void publishDiagnostics()
     ", \"timeouts\": " + String(wavinController.timeoutCount) +
     ", \"errors\": " + String(wavinController.errorCount) +
     ", \"last_exception\": " + String(wavinController.lastExceptionCode) +
+    // Timeouts per register category, timeouts with a partial reply, and the last timed out
+    // request as "category/page/index function bytes_received"
+    ", \"timeouts_elements\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_ELEMENTS]) +
+    ", \"timeouts_packed_data\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_PACKED_DATA]) +
+    ", \"timeouts_channels\": " + String(wavinController.timeoutByCategory[WavinController::CATEGORY_CHANNELS]) +
+    ", \"timeouts_partial\": " + String(wavinController.partialTimeoutCount) +
+    ", \"last_timeout\": \"" + String(wavinController.lastTimeoutCategory) + "/" + String(wavinController.lastTimeoutPage) +
+      "/" + String(wavinController.lastTimeoutIndex) + " 0x" + String(wavinController.lastTimeoutFunction, HEX) +
+      " rx" + String(wavinController.lastTimeoutBytes) + "\"" +
     ", \"mqtt_reconnects\": " + String(mqttConnectCount > 0 ? mqttConnectCount - 1 : 0) +
     ", \"wifi_rssi\": " + String(WiFi.RSSI()) + "}"
   );

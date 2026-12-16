@@ -42,8 +42,20 @@ class WavinController
     uint8_t  lastExceptionCode = 0;   // exception code of the last error reply (0 = none yet)
     uint16_t maxReplyTime_ms = 0;     // longest time from request to complete reply
 
+    // Details of timeouts, to find which requests are not answered
+    uint32_t timeoutByCategory[8] = {0};  // timeouts per register category (CATEGORY_...)
+    uint32_t partialTimeoutCount = 0;     // timeouts where some bytes were received, but not a valid reply
+    uint8_t  lastTimeoutCategory = 0;
+    uint8_t  lastTimeoutPage = 0;
+    uint8_t  lastTimeoutIndex = 0;
+    uint8_t  lastTimeoutFunction = 0;     // Modbus function code of the request
+    uint8_t  lastTimeoutBytes = 0;        // bytes received before the timeout
+
   private:
     uint16_t recieveTimeout_ms;
+    uint8_t requestCategory = 0;   // the request being answered, kept for timeout details
+    uint8_t requestPage = 0;
+    uint8_t requestIndex = 0;
     void transmit(uint8_t *data, uint8_t lenght);
     bool recieve(uint16_t *reply, uint8_t cmdtype);
     unsigned int calculateCRC(unsigned char *frame, unsigned char bufferSize);

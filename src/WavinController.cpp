@@ -90,6 +90,13 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
     }
   }
   timeoutCount++;
+  if (requestCategory < 8) timeoutByCategory[requestCategory]++;
+  if (n > 0) partialTimeoutCount++;
+  lastTimeoutCategory = requestCategory;
+  lastTimeoutPage = requestPage;
+  lastTimeoutIndex = requestIndex;
+  lastTimeoutFunction = cmdtype;
+  lastTimeoutBytes = n;
   return false;
 }
 
@@ -122,6 +129,9 @@ bool WavinController::readRegisters(uint8_t category, uint8_t page, uint8_t inde
   message[6] = crc & 0xFF;
   message[7] = crc >> 8;
 
+  requestCategory = category;
+  requestPage = page;
+  requestIndex = index;
   transmit(message, 8);
 
   return recieve(reply, MODBUS_READ_REGISTER);
@@ -146,6 +156,9 @@ bool WavinController::writeRegister(uint8_t category, uint8_t page, uint8_t inde
   message[8] = crc & 0xFF;
   message[9] = crc >> 8;
 
+  requestCategory = category;
+  requestPage = page;
+  requestIndex = index;
   transmit(message, 10);
 
   uint16_t reply[1];
@@ -172,6 +185,9 @@ bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_
   message[10] = crc & 0xFF;
   message[11] = crc >> 8;
 
+  requestCategory = category;
+  requestPage = page;
+  requestIndex = index;
   transmit(message, 12);
 
   uint16_t reply[1];
