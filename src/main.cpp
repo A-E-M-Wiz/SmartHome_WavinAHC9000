@@ -45,6 +45,14 @@ unsigned long lastUpdateTime = 0;
 
 const uint16_t POLL_TIME_MS = 5000;
 
+// MQTT keepalive: the broker disconnects the module after 1.5 x this time without traffic.
+// 60 s gives room for slow Modbus polls without dropping the connection. The drops were seen
+// mostly on a module with all 11 Wavin channels in use, where a full poll takes longest.
+const uint16_t MQTT_KEEPALIVE_S = 60;
+// Longest time to wait for an answer from the broker (e.g. when connecting).
+// Kept below the 10 s OTA timeout, so a stuck broker cannot block OTA updates.
+const uint16_t MQTT_SOCKET_TIMEOUT_S = 5;
+
 struct lastKnownValue_t {
   uint16_t temperature;
   uint16_t setpoint;
@@ -226,6 +234,11 @@ void setup()
 
   mqttClient.setServer(MQTT_SERVER.c_str(), MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
+  mqttClient.setKeepAlive(MQTT_KEEPALIVE_S);
+  mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
+
+  // WiFi settings come from PrivateConfig.h on every start, so they are not saved to flash
+  WiFi.persistent(false);
 
   // Network hostname, must be set before WiFi.begin()
   WiFi.hostname(OTA_HOSTNAME);
@@ -241,6 +254,9 @@ void loop()
   if (WiFi.status() != WL_CONNECTED)
   {
     WiFi.mode(WIFI_STA);
+    // Keep the WiFi radio always on (no modem sleep), so the module answers without delay.
+    // Costs about 50 mA more at 3.3 V.
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
     WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str());
 
     if (WiFi.waitForConnectResult() != WL_CONNECTED) return;
