@@ -51,6 +51,19 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
       buffer[n] = Serial.read();
       n++;
 
+      // Error reply: function code with the high bit set (e.g. 0xC3 for 0x43), then one
+      // exception code and the CRC, 5 bytes in all (see the Wavin Modbus description, chapter 4).
+      // Without this check the error reply is not recognised, and we wait for the full timeout.
+      if (n == 5 &&
+        buffer[0] == MODBUS_DEVICE &&
+        buffer[1] == (cmdtype | 0x80) &&
+        calculateCRC(buffer, n) == 0)
+      {
+        lastExceptionCode = buffer[2];
+        errorCount++;
+        return false;
+      }
+
       if (n > 5 &&
         buffer[0] == MODBUS_DEVICE &&
         buffer[1] == cmdtype &&
@@ -58,7 +71,14 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
       {
         // Complete package
         uint16_t crc = calculateCRC(buffer, n);
-        if (crc != 0) return false;
+        if (crc != 0)
+        {
+          errorCount++;
+          return false;
+        }
+
+        unsigned long replyTime = millis() - start_time;
+        if (replyTime > maxReplyTime_ms) maxReplyTime_ms = replyTime;
 
         // CRC ok, copy to reply buffer
         for (int j = 0; j < buffer[2] / 2; j++)
@@ -69,6 +89,7 @@ bool WavinController::recieve(uint16_t *reply, uint8_t cmdtype)
       }
     }
   }
+  timeoutCount++;
   return false;
 }
 

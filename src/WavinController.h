@@ -35,7 +35,13 @@ class WavinController
     static const uint8_t  CHANNELS_PRIMARY_ELEMENT = 0x02;
     static const uint16_t CHANNELS_PRIMARY_ELEMENT_ELEMENT_MASK = 0x003f;
     static const uint16_t CHANNELS_PRIMARY_ELEMENT_ALL_TP_LOST_MASK = 0x0400;
-    
+
+    // Modbus statistics since start, published as diagnostics
+    uint32_t timeoutCount = 0;        // no (complete) reply within the timeout
+    uint32_t errorCount = 0;          // error reply from the controller, or CRC error
+    uint8_t  lastExceptionCode = 0;   // exception code of the last error reply (0 = none yet)
+    uint16_t maxReplyTime_ms = 0;     // longest time from request to complete reply
+
   private:
     uint16_t recieveTimeout_ms;
     void transmit(uint8_t *data, uint8_t lenght);
