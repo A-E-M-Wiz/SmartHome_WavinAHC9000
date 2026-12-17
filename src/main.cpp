@@ -75,7 +75,12 @@ struct lastKnownValue_t {
 
 const uint16_t LAST_VALUE_UNKNOWN = 0xFFFF;
 
-bool configurationPublished[WavinController::NUMBER_OF_CHANNELS];
+// HomeAssistant discovery messages are sent once after start of the module, not on every MQTT
+// reconnect. They are retained, so the broker keeps them and gives them to HomeAssistant also
+// after a restart of HomeAssistant. Sending them again on every reconnect would only add load
+// when the network is already unstable. A discovery message that could not be sent is tried
+// again on the next poll. A channel taken into use later is announced when it is first found.
+bool configurationPublished[WavinController::NUMBER_OF_CHANNELS];   // all false at start
 
 // Standby temperature of each channel as read from the controller, LAST_VALUE_UNKNOWN until read
 uint16_t standbyTemperature[WavinController::NUMBER_OF_CHANNELS];
@@ -232,7 +237,6 @@ void resetLastSentValues()
     lastSentValues[i].status = LAST_VALUE_UNKNOWN;
     lastSentValues[i].mode = LAST_VALUE_UNKNOWN;
 
-    configurationPublished[i] = false;
     standbyTemperature[i] = LAST_VALUE_UNKNOWN;
   }
   lastSentStandbyPayload = "";
@@ -298,9 +302,9 @@ String deviceJson()
 }
 
 
-// Publish discovery messages for HomeAssistant
+// Publish discovery messages for HomeAssistant. Returns true when all were sent.
 // See https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery
-void publishConfiguration(uint8_t channelIndex)
+bool publishConfiguration(uint8_t channelIndex)
 {
   String id = mqttDeviceNameWithMac + "_" + channelId(channelIndex);   // e.g. floorXXXXXXXXXXXX_ch3
   String name = "Channel " + String(channelNumber(channelIndex));      // HomeAssistant adds the device name in front
@@ -332,7 +336,7 @@ void publishConfiguration(uint8_t channelIndex)
     deviceJson() + "}"
   );
 
-  mqttClient.publish(climateTopic.c_str(), climateMessage.c_str(), true);
+  bool allSent = mqttClient.publish(climateTopic.c_str(), climateMessage.c_str(), true);
 
   if (THERMOSTAT_BATTERY)
   {
@@ -347,10 +351,10 @@ void publishConfiguration(uint8_t channelIndex)
       "\"qos\": \"0\", " +
       deviceJson() + "}"
     );
-    mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true);
+    if (!mqttClient.publish(batteryTopic.c_str(), batteryMessage.c_str(), true)) allSent = false;
   }
 
-  configurationPublished[channelIndex] = true;
+  return allSent;
 }
 
 
@@ -625,7 +629,8 @@ void loop()
           
           mqttClient.publish(will.c_str(), (const uint8_t *)"True", 4, true);
 
-          // Forces resending of all parameters to server
+          // Forces resending of all values to the server. Discovery messages are not sent again,
+          // see configurationPublished.
           resetLastSentValues();
 
           mqttConnectCount++;
@@ -688,7 +693,7 @@ void loop()
 
           if(!configurationPublished[channelIndex])
           {
-            publishConfiguration(channelIndex);
+            configurationPublished[channelIndex] = publishConfiguration(channelIndex);
           }
 
           // The status of the output for the channel
