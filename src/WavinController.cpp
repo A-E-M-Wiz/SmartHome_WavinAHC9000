@@ -79,6 +79,13 @@ bool WavinController::recieve(uint16_t *reply, uint8_t replySize, uint8_t cmdtyp
           return false;
         }
 
+        // A read must return all registers asked for, or the caller would use old values
+        if (cmdtype == MODBUS_READ_REGISTER && buffer[2] / 2 < replySize)
+        {
+          errorCount++;
+          return false;
+        }
+
         unsigned long replyTime = millis() - start_time;
         if (replyTime > maxReplyTime_ms) maxReplyTime_ms = replyTime;
 

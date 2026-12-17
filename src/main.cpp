@@ -53,6 +53,7 @@ WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
 
 unsigned long lastUpdateTime = 0;
+bool pollNow = false;   // set by a command from HomeAssistant, so the result is read at once
 
 const uint16_t POLL_TIME_MS = 5000;
 
@@ -78,7 +79,6 @@ bool configurationPublished[WavinController::NUMBER_OF_CHANNELS];
 
 // Standby temperature of each channel as read from the controller, LAST_VALUE_UNKNOWN until read
 uint16_t standbyTemperature[WavinController::NUMBER_OF_CHANNELS];
-uint8_t standbyReadAttempts[WavinController::NUMBER_OF_CHANNELS];
 String lastSentStandbyPayload;
 
 // Channels without a thermostat do not change during normal use, so they are not read on
@@ -178,7 +178,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
   if (topicString == MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_SUFFIX_STANDBY_SET)
   {
     writeStandbyTemperature(payloadString);
-    lastUpdateTime = 0;
+    pollNow = true;
     return;
   }
 
@@ -217,7 +217,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
   }
 
   // Force re-read of registers from controller now
-  lastUpdateTime = 0;
+  pollNow = true;
 
 }
 
@@ -234,7 +234,6 @@ void resetLastSentValues()
 
     configurationPublished[i] = false;
     standbyTemperature[i] = LAST_VALUE_UNKNOWN;
-    standbyReadAttempts[i] = 0;
   }
   lastSentStandbyPayload = "";
 }
@@ -359,34 +358,11 @@ void publishConfiguration(uint8_t channelIndex)
 // Standby temperature
 // The temperature the controller holds a channel at in mode "off". The controller stores it
 // per channel, but HomeAssistant shows it as one setting for all channels of the module.
-// It is read once per MQTT connection, and only written when it is changed in HomeAssistant.
+// It is read on every poll together with the setpoint and mode, and only written when it is
+// changed in HomeAssistant.
 // ---------------------------------------------------------------------------
 const float STANDBY_MIN_TEMP = 5.0;   // lowest standby temperature that can be set in HomeAssistant
-const uint8_t STANDBY_MAX_READ_ATTEMPTS = 2;   // polls to try reading a channel, per MQTT connection
 bool standbyDiscoveryPublished = false;
-
-
-// True when a channel's standby temperature is not known and will not be read again
-bool standbyReadGivenUp(uint8_t channelIndex)
-{
-  return standbyTemperature[channelIndex] == LAST_VALUE_UNKNOWN &&
-         standbyReadAttempts[channelIndex] >= STANDBY_MAX_READ_ATTEMPTS;
-}
-
-
-// Read the standby temperature of a used channel, if it is not known yet
-void readStandbyTemperature(uint8_t channelIndex)
-{
-  if (standbyTemperature[channelIndex] != LAST_VALUE_UNKNOWN) return;
-  if (standbyReadGivenUp(channelIndex)) return;
-  standbyReadAttempts[channelIndex]++;
-
-  uint16_t registers[1];
-  if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_STANDBY_TEMPERATURE, 1, registers))
-  {
-    standbyTemperature[channelIndex] = registers[0];
-  }
-}
 
 
 // Write a new standby temperature from HomeAssistant to all used channels.
@@ -402,8 +378,6 @@ void writeStandbyTemperature(const String &payload)
     if (channelState[channelIndex] != CHANNEL_USED) continue;
 
     wavinController.writeRegister(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_STANDBY_TEMPERATURE, temperature);
-    standbyTemperature[channelIndex] = LAST_VALUE_UNKNOWN;   // read again on the next poll
-    standbyReadAttempts[channelIndex] = 0;
   }
 }
 
@@ -436,9 +410,8 @@ bool publishStandbyConfiguration()
 }
 
 
-// Publish the standby temperature when all used channels have been read (or given up) and it
-// has changed. The value is the one of the first channel read; all_channels_equal tells if the
-// others match. Channels that could not be read are left out.
+// Publish the standby temperature when all used channels have been read and it has changed.
+// The value is the one of the first channel; all_channels_equal tells if the others match.
 void publishStandbyTemperature()
 {
   if (!standbyDiscoveryPublished) standbyDiscoveryPublished = publishStandbyConfiguration();
@@ -448,7 +421,6 @@ void publishStandbyTemperature()
   for (uint8_t channelIndex = 0; channelIndex < WavinController::NUMBER_OF_CHANNELS; channelIndex++)
   {
     if (channelState[channelIndex] != CHANNEL_USED) continue;
-    if (standbyReadGivenUp(channelIndex)) continue;
     if (standbyTemperature[channelIndex] == LAST_VALUE_UNKNOWN) return;   // not all read yet
 
     if (value == LAST_VALUE_UNKNOWN) value = standbyTemperature[channelIndex];
@@ -671,8 +643,10 @@ void loop()
         return;
     }
 
-    if (lastUpdateTime + POLL_TIME_MS < millis())
+    // Elapsed time by subtraction, so the poll keeps running when millis() wraps around (49 days)
+    if (pollNow || millis() - lastUpdateTime >= POLL_TIME_MS)
     {
+      pollNow = false;
       lastUpdateTime = millis();
 
       unsigned long pollStart = millis();
@@ -696,10 +670,13 @@ void loop()
           continue;
         }
 
-        if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channelIndex, WavinController::CHANNELS_PRIMARY_ELEMENT, 1, registers))
+        // Each channel is read with 3 Modbus requests: the channel registers (output and
+        // thermostat), the packed data (setpoint, standby temperature and mode) and the thermostat.
+        // Registers in between that are not used are read along, as one request is faster than two.
+        if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channelIndex, WavinController::CHANNELS_TIMER_EVENT, WavinController::CHANNELS_PRIMARY_ELEMENT + 1, registers))
         {
-          uint16_t primaryElement = registers[0] & WavinController::CHANNELS_PRIMARY_ELEMENT_ELEMENT_MASK;
-          bool allThermostatsLost = registers[0] & WavinController::CHANNELS_PRIMARY_ELEMENT_ALL_TP_LOST_MASK;
+          uint16_t primaryElement = registers[WavinController::CHANNELS_PRIMARY_ELEMENT] & WavinController::CHANNELS_PRIMARY_ELEMENT_ELEMENT_MASK;
+          bool allThermostatsLost = registers[WavinController::CHANNELS_PRIMARY_ELEMENT] & WavinController::CHANNELS_PRIMARY_ELEMENT_ALL_TP_LOST_MASK;
 
           if(primaryElement==0)
           {
@@ -714,39 +691,9 @@ void loop()
             publishConfiguration(channelIndex);
           }
 
-          readStandbyTemperature(channelIndex);
-
-          // Read the current setpoint programmed for channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, 1, registers))
+          // The status of the output for the channel
           {
-            uint16_t setpoint = registers[0];
-
-            String topic = channelTopic(channelIndex, MQTT_SUFFIX_SETPOINT_GET);
-            String payload = temperatureAsFloatString(setpoint);
-
-            publishIfNewValue(topic, payload, setpoint, &(lastSentValues[channelIndex].setpoint));
-          }
-
-          // Read the current mode for the channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_CONFIGURATION, 1, registers))
-          {
-            uint16_t mode = registers[0] & WavinController::PACKED_DATA_CONFIGURATION_MODE_MASK; 
-
-            String topic = channelTopic(channelIndex, MQTT_SUFFIX_MODE_GET);
-            if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_STANDBY)
-            {
-              publishIfNewValue(topic, MQTT_VALUE_MODE_STANDBY, mode, &(lastSentValues[channelIndex].mode));
-            }
-            else if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_MANUAL)
-            {
-              publishIfNewValue(topic, MQTT_VALUE_MODE_MANUAL, mode, &(lastSentValues[channelIndex].mode));
-            }            
-          }
-
-          // Read the current status of the output for channel
-          if (wavinController.readRegisters(WavinController::CATEGORY_CHANNELS, channelIndex, WavinController::CHANNELS_TIMER_EVENT, 1, registers))
-          {
-            uint16_t status = registers[0] & WavinController::CHANNELS_TIMER_EVENT_OUTP_ON_MASK;
+            uint16_t status = registers[WavinController::CHANNELS_TIMER_EVENT] & WavinController::CHANNELS_TIMER_EVENT_OUTP_ON_MASK;
 
             String topic = channelTopic(channelIndex, MQTT_SUFFIX_OUTPUT);
             String payload;
@@ -756,6 +703,31 @@ void loop()
               payload = "off";
 
             publishIfNewValue(topic, payload, status, &(lastSentValues[channelIndex].status));
+          }
+
+          // Read the setpoint, standby temperature and mode of the channel
+          if (wavinController.readRegisters(WavinController::CATEGORY_PACKED_DATA, channelIndex, WavinController::PACKED_DATA_MANUAL_TEMPERATURE, WavinController::PACKED_DATA_CONFIGURATION + 1, registers))
+          {
+            uint16_t setpoint = registers[WavinController::PACKED_DATA_MANUAL_TEMPERATURE];
+
+            String topic = channelTopic(channelIndex, MQTT_SUFFIX_SETPOINT_GET);
+            String payload = temperatureAsFloatString(setpoint);
+
+            publishIfNewValue(topic, payload, setpoint, &(lastSentValues[channelIndex].setpoint));
+
+            standbyTemperature[channelIndex] = registers[WavinController::PACKED_DATA_STANDBY_TEMPERATURE];
+
+            uint16_t mode = registers[WavinController::PACKED_DATA_CONFIGURATION] & WavinController::PACKED_DATA_CONFIGURATION_MODE_MASK;
+
+            topic = channelTopic(channelIndex, MQTT_SUFFIX_MODE_GET);
+            if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_STANDBY)
+            {
+              publishIfNewValue(topic, MQTT_VALUE_MODE_STANDBY, mode, &(lastSentValues[channelIndex].mode));
+            }
+            else if(mode == WavinController::PACKED_DATA_CONFIGURATION_MODE_MANUAL)
+            {
+              publishIfNewValue(topic, MQTT_VALUE_MODE_MANUAL, mode, &(lastSentValues[channelIndex].mode));
+            }
           }
 
           // If a thermostat for the channel is connected to the controller
