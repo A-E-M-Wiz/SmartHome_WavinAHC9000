@@ -64,6 +64,13 @@ const uint16_t MQTT_KEEPALIVE_S = 60;
 // Longest time to wait for an answer from the broker (e.g. when connecting).
 // Kept below the 10 s OTA timeout, so a stuck broker cannot block OTA updates.
 const uint16_t MQTT_SOCKET_TIMEOUT_S = 5;
+// Shortest time between two attempts to connect to the broker. Without it, a broker that refuses
+// the connection at once (e.g. while it is stopped or starting) would be tried many times a second.
+// The first attempt after a lost connection is made at once, unless the connection was made less
+// than MQTT_RETRY_MS before.
+const unsigned long MQTT_RETRY_MS = 5000;
+unsigned long lastMqttAttempt = 0;
+bool mqttAttempted = false;   // false until the first attempt, so the first one is not delayed
 
 struct lastKnownValue_t {
   uint16_t temperature;
@@ -615,6 +622,11 @@ void loop()
 
     if (!mqttClient.connected())
     {
+      // Elapsed time by subtraction, so it stays correct when millis() wraps around (49 days)
+      if (mqttAttempted && millis() - lastMqttAttempt < MQTT_RETRY_MS) return;
+      mqttAttempted = true;
+      lastMqttAttempt = millis();
+
       String will = String(MQTT_PREFIX + mqttDeviceNameWithMac + MQTT_ONLINE);
       if (mqttClient.connect(mqttClientWithMac.c_str(), MQTT_USER.c_str(), MQTT_PASS.c_str(), will.c_str(), 1, true, "False") )
       {
