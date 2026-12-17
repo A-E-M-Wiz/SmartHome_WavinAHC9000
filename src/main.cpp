@@ -371,6 +371,11 @@ bool publishConfiguration(uint8_t channelIndex)
 // per channel, but HomeAssistant shows it as one setting for all channels of the module.
 // It is read on every poll together with the setpoint and mode, and only written when it is
 // changed in HomeAssistant.
+// The controller allows a different standby temperature per channel, but this firmware writes
+// the same value to all used channels and shows only the value of the first one. Different
+// values (e.g. one channel changed on the controller) are therefore shown as a problem by the
+// diagnostic sensor "Standby temperature check", as HomeAssistant would not show the true value
+// of the other channels.
 // ---------------------------------------------------------------------------
 const float STANDBY_MIN_TEMP = 5.0;   // lowest standby temperature that can be set in HomeAssistant
 bool standbyDiscoveryPublished = false;
@@ -393,7 +398,8 @@ void writeStandbyTemperature(const String &payload)
 }
 
 
-// Discovery message for the standby temperature setting. Returns true when it was sent.
+// Discovery messages for the standby temperature setting and the "Standby temperature check"
+// sensor. Returns true when both were sent.
 bool publishStandbyConfiguration()
 {
   String topic = String("homeassistant/number/" + mqttDeviceNameWithMac + "/standby_temperature/config");
@@ -404,7 +410,6 @@ bool publishStandbyConfiguration()
     "\"command_topic\": \"~" + MQTT_SUFFIX_STANDBY_SET + "\", "
     "\"state_topic\": \"~" + MQTT_SUFFIX_STANDBY_GET + "\", "
     "\"value_template\": \"{{ value_json.value }}\", "
-    "\"json_attributes_topic\": \"~" + MQTT_SUFFIX_STANDBY_GET + "\", "
     "\"min\": " + String(STANDBY_MIN_TEMP, 1) + ", "
     "\"max\": " + String(MAX_TEMP, 1) + ", "
     "\"step\": " + String(TEMP_STEP, 1) + ", "
@@ -417,12 +422,35 @@ bool publishStandbyConfiguration()
     "\"payload_not_available\": \"False\", " +
     deviceJson() + "}"
   );
-  return mqttClient.publish(topic.c_str(), message.c_str(), true);
+  bool allSent = mqttClient.publish(topic.c_str(), message.c_str(), true);
+
+  // "Problem" when the used channels do not all have the same standby temperature (see above).
+  // Uses the field "check" of the standby temperature message.
+  String checkTopic = String("homeassistant/binary_sensor/" + mqttDeviceNameWithMac + "/standby_temperature_check/config");
+  String checkMessage = String(
+    "{\"name\": \"Standby temperature check\", "
+    "\"unique_id\": \"" + mqttDeviceNameWithMac + "_standby_temperature_check\", "
+    "\"~\": \"" + MQTT_PREFIX + mqttDeviceNameWithMac + "\", "
+    "\"state_topic\": \"~" + MQTT_SUFFIX_STANDBY_GET + "\", "
+    "\"value_template\": \"{{ value_json.check }}\", "
+    "\"payload_on\": \"problem\", "
+    "\"payload_off\": \"ok\", "
+    "\"device_class\": \"problem\", "
+    "\"entity_category\": \"diagnostic\", "
+    "\"availability_topic\": \"~" + MQTT_ONLINE + "\", "
+    "\"payload_available\": \"True\", "
+    "\"payload_not_available\": \"False\", " +
+    deviceJson() + "}"
+  );
+  if (!mqttClient.publish(checkTopic.c_str(), checkMessage.c_str(), true)) allSent = false;
+
+  return allSent;
 }
 
 
 // Publish the standby temperature when all used channels have been read and it has changed.
-// The value is the one of the first channel; all_channels_equal tells if the others match.
+// The value is the one of the first used channel. The field "check" is "problem" when another
+// used channel has a different value, else "ok"; the "Standby temperature check" sensor uses it.
 void publishStandbyTemperature()
 {
   if (!standbyDiscoveryPublished) standbyDiscoveryPublished = publishStandbyConfiguration();
@@ -441,7 +469,7 @@ void publishStandbyTemperature()
 
   String payload = String(
     "{\"value\": " + temperatureAsFloatString(value) +
-    ", \"all_channels_equal\": " + (allEqual ? "true" : "false") + "}"
+    ", \"check\": \"" + (allEqual ? "ok" : "problem") + "\"}"
   );
   if (payload == lastSentStandbyPayload) return;
 
@@ -473,7 +501,7 @@ struct DiagSensor {
   const char *name;         // name shown in HomeAssistant
   const char *unit;         // "" for none
   const char *deviceClass;  // "" for none
-  const char *stateClass;
+  const char *stateClass;   // "" for none (text values)
 };
 
 const DiagSensor DIAG_SENSORS[] = {
@@ -485,7 +513,15 @@ const DiagSensor DIAG_SENSORS[] = {
   {"mqtt_reconnects", "MQTT reconnects",   "",    "",                "total_increasing"},
   {"uptime_s",        "Uptime",            "s",   "duration",        "total_increasing"},
   {"wifi_rssi",       "WiFi signal",       "dBm", "signal_strength", "measurement"},
+  // Free memory, and the largest block of it. A largest block that keeps getting smaller while
+  // the free memory stays the same means the memory is getting fragmented.
+  {"free_heap",       "Free memory",       "B",   "data_size",       "measurement"},
+  {"max_free_block",  "Largest free block", "B",  "data_size",       "measurement"},
+  // Why the module started last time, e.g. "Power On", "Software Watchdog" or "Exception"
+  {"reset_reason",    "Reset reason",      "",    "",                ""},
 };
+
+String resetReason;   // read once at start, see setup()
 
 
 // Discovery messages for the diagnostic sensors. Returns true when all were sent.
@@ -505,11 +541,11 @@ bool publishDiagnosticsConfiguration()
       "\"state_topic\": \"" + stateTopic + "\", "
       "\"value_template\": \"{{ value_json." + sensor.key + " }}\", "
       "\"entity_category\": \"diagnostic\", "
-      "\"state_class\": \"" + sensor.stateClass + "\", "
       "\"availability_topic\": \"" + availabilityTopic + "\", "
       "\"payload_available\": \"True\", "
       "\"payload_not_available\": \"False\", "
     );
+    if (strlen(sensor.stateClass) > 0)  message += "\"state_class\": \"" + String(sensor.stateClass) + "\", ";
     if (strlen(sensor.unit) > 0)        message += "\"unit_of_measurement\": \"" + String(sensor.unit) + "\", ";
     if (strlen(sensor.deviceClass) > 0) message += "\"device_class\": \"" + String(sensor.deviceClass) + "\", ";
     // All diagnostics fields, also those without their own sensor, as attributes of the timeouts sensor
@@ -563,7 +599,10 @@ void publishDiagnostics()
       "/" + String(wavinController.lastTimeoutIndex) + " 0x" + String(wavinController.lastTimeoutFunction, HEX) +
       " rx" + String(wavinController.lastTimeoutBytes) + "\"" +
     ", \"mqtt_reconnects\": " + String(mqttConnectCount > 0 ? mqttConnectCount - 1 : 0) +
-    ", \"wifi_rssi\": " + String(WiFi.RSSI()) + "}"
+    ", \"wifi_rssi\": " + String(WiFi.RSSI()) +
+    ", \"free_heap\": " + String(ESP.getFreeHeap()) +
+    ", \"max_free_block\": " + String(ESP.getMaxFreeBlockSize()) +
+    ", \"reset_reason\": \"" + resetReason + "\"}"
   );
   mqttClient.publish(topic.c_str(), payload.c_str(), true);
 }
@@ -571,6 +610,8 @@ void publishDiagnostics()
 
 void setup()
 {
+  resetReason = ESP.getResetReason();
+
   uint8_t mac[6];
   WiFi.macAddress(mac);
 
