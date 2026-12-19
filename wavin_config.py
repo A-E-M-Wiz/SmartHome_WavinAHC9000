@@ -9,6 +9,9 @@
 #        - checks the OTA password and the hostname
 #        - passes the module number to the compiler (WAVIN_MODULE)
 #        - uses the module's hostname as OTA upload target, unless --upload-port is given
+#        - passes the firmware version to the compiler (WAVIN_FW_VERSION): the short git commit
+#          hash, with "-dirty" when tracked files differ from the commit. src/PrivateConfig.h
+#          is left out of that check, because it always holds local values.
 #  post: - adds the OTA password to the OTA upload command (--auth). This must be done after
 #          the platform's build setup, which sets the upload flags.
 #
@@ -19,6 +22,7 @@
 
 import os
 import re
+import subprocess
 
 from SCons.Script import COMMAND_LINE_TARGETS
 
@@ -58,6 +62,22 @@ def active_lines(text, module):
     return "\n".join(lines)
 
 
+def git(*args):
+    return subprocess.run(["git", *args], cwd=env.subst("$PROJECT_DIR"), capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def firmware_version():
+    """Short git commit hash, with "-dirty" for uncommitted changes. "unknown" without git."""
+    try:
+        version = git("rev-parse", "--short", "HEAD")
+        changes = git("status", "--porcelain", "--untracked-files=no", "--", ".",
+                      ":(exclude)src/PrivateConfig.h")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return version + ("-dirty" if changes else "")
+
+
 def value_of(text, name):
     match = re.search(name + r'\s*\[\s*\]\s*=\s*"([^"]*)"', text)
     return match.group(1) if match else ""
@@ -74,6 +94,7 @@ if not env.get("WAVIN_CONFIG_PRE_DONE"):
         fail("custom_wavin_module is not set for this environment (see platformio.ini).")
 
     env.Append(CPPDEFINES=[("WAVIN_MODULE", module)])
+    env.Append(CPPDEFINES=[("WAVIN_FW_VERSION", env.StringifyMacro(firmware_version()))])
 
     # "pio run -t clean" is run as an SCons clean (-c), not as a target
     if not env.GetOption("clean") and not NO_BUILD_TARGETS.intersection(COMMAND_LINE_TARGETS):
